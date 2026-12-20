@@ -6,6 +6,7 @@
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <errno.h>
 #include <linux/limits.h>
 #include <locale.h>
 #include <signal.h>
@@ -14,8 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define VERBOSE_KEYS 1
@@ -98,6 +101,11 @@ static ConfirmKind confirm_kind = CONF_NONE;
 static Window confirm_target = None;
 static Window confirm_win = None;
 static bool confirm_kb_grabbed = false;
+
+/* 强制关闭兜底：目标窗口不响应 WM_DELETE_WINDOW 时的超时销毁 */
+#define KILL_WAIT_TICKS 3 /* 每个 tick 100ms */
+static Window kill_pending_win = None;
+static int kill_wait_ticks;
 
 static void die(const char *fmt, ...) {
   va_list ap;
@@ -243,6 +251,9 @@ static bool protodel(Window w) {
 
 /* --- Confirmation dialog helpers ------------------------------------- */
 
+static void drawbar(void);
+static void remove_client(int i);
+
 static const char *confirm_msg(ConfirmKind kind) {
   if (kind == CONF_QUIT)
     return "Quit stab?  All tabs will be closed.";
@@ -268,6 +279,10 @@ static void do_killtab_window(Window w) {
     ev.xclient.data.l[0] = (long)a_wmdelete;
     ev.xclient.data.l[1] = CurrentTime;
     XSendEvent(dpy, w, False, NoEventMask, &ev);
+    /* 目标不理会 WM_DELETE_WINDOW（挂起、卡在退出流程）时标签会一直留着，
+       登记超时兜底，确认关闭的标签最终一定消失 */
+    kill_pending_win = w;
+    kill_wait_ticks = KILL_WAIT_TICKS;
   } else {
     XKillClient(dpy, w);
   }
@@ -324,13 +339,42 @@ static void confirm_resolve(bool ok) {
   ConfirmKind kind = confirm_kind;
   Window target = confirm_target;
   confirm_hide();
+  /* 对话框 unmapped 后容器自身收不到绘制，主动重绘标签栏，清掉残留像素 */
+  drawbar();
   if (!ok)
     return;
   if (kind == CONF_QUIT) {
     running = false;
   } else if (kind == CONF_CLOSE_TAB) {
+    int i = getclient(target);
+    /* 乐观关闭：先在本地摘掉标签并让窗口让位，界面零延迟更新；
+       结束 st 进程放到后面异步做，不再等它的 DestroyNotify */
+    if (i >= 0)
+      remove_client(i);
+    if (target != None)
+      XUnmapWindow(dpy, target);
     do_killtab_window(target);
   }
+}
+
+/* 键盘抓取：抓在容器窗口 win 上。容器永远 viewable，也不受"当前是第几个
+   标签、对话框是否已经映射完成"影响；触发对话框的那次被动 grab 还没释放时
+   首次抓取可能失败，所以重试几次，失败也不再静默。 */
+static void confirm_grab(void) {
+  struct timespec ts = {0, 1000000}; /* 1ms */
+  int tries;
+  if (confirm_kb_grabbed)
+    return;
+  for (tries = 0; tries < 5; tries++) {
+    if (XGrabKeyboard(dpy, win, False, GrabModeAsync, GrabModeAsync,
+                      CurrentTime) == GrabSuccess) {
+      confirm_kb_grabbed = true;
+      return;
+    }
+    XFlush(dpy);
+    nanosleep(&ts, NULL);
+  }
+  fprintf(stderr, "stab: cannot grab keyboard for confirmation dialog\n");
 }
 
 static void confirm_show(ConfirmKind kind, Window target) {
@@ -371,12 +415,8 @@ static void confirm_show(ConfirmKind kind, Window target) {
     XMoveResizeWindow(dpy, confirm_win, x, y, w, h);
   }
   XMapRaised(dpy, confirm_win);
-  XSync(dpy, False);
-  if (!confirm_kb_grabbed) {
-    if (XGrabKeyboard(dpy, confirm_win, False, GrabModeAsync, GrabModeAsync,
-                      CurrentTime) == GrabSuccess)
-      confirm_kb_grabbed = true;
-  }
+  XFlush(dpy);
+  confirm_grab();
   confirm_draw();
   XRaiseWindow(dpy, confirm_win);
   XFlush(dpy);
@@ -632,8 +672,9 @@ static void drawbar(void) {
     }
   }
 commit:
-  XCopyArea(dpy, pm, win, gc, 0, 0, ww, wh, 0, 0);
-  XSync(dpy, False);
+  /* 只回贴标签栏那一条：整窗拷贝等于每次刷新都把整个窗口像素搬一遍 */
+  XCopyArea(dpy, pm, win, gc, 0, 0, ww, bh, 0, 0);
+  XFlush(dpy);
 }
 
 static void resize(int i, int w, int h) {
@@ -903,12 +944,16 @@ static void manage(Window w) {
   focus(pos);
 }
 
-static void unmanage(int i) {
+/* 把一个标签从标签栏摘掉：不依赖窗口是否已经销毁。
+   关闭标签时先走这里让界面立刻更新，再去结束 st 进程 */
+static void remove_client(int i) {
   if (i < 0 || i >= nclients)
     return;
   /* If the tab we were asking to close disappears on its own, cancel dialog. */
   if (confirm_kind == CONF_CLOSE_TAB && clients[i]->win == confirm_target)
     confirm_hide();
+  if (clients[i]->win == kill_pending_win)
+    kill_pending_win = None;
   free(clients[i]);
   if (nclients > 1) {
     memmove(&clients[i], &clients[i + 1], (nclients - i - 1) * sizeof *clients);
@@ -937,6 +982,9 @@ static void unmanage(int i) {
     drawbar();
   }
 }
+
+/* 窗口被销毁/取消映射时同步标签栏 */
+static void unmanage(int i) { remove_client(i); }
 
 static void buttonpress(const XEvent *e) {
   const XButtonPressedEvent *ev = &e->xbutton;
@@ -1039,6 +1087,11 @@ static void focusin(const XEvent *e) {
   int revert;
   if (ev->mode == NotifyUngrab)
     return;
+  /* 确认对话框在等键盘：别把焦点抢给某个标签，顺手把 grab 补回来 */
+  if (confirm_kind != CONF_NONE) {
+    confirm_grab();
+    return;
+  }
   XGetInputFocus(dpy, &focused, &revert);
   if (focused == win && nclients > 0)
     focus(sel);
@@ -1212,6 +1265,11 @@ static void cleanup(void) {
   int i;
   for (i = 0; i < nclients; i++)
     XKillClient(dpy, clients[i]->win);
+  /* 乐观关闭后可能还有进程没走完，退出前一起收掉 */
+  if (kill_pending_win != None) {
+    XKillClient(dpy, kill_pending_win);
+    kill_pending_win = None;
+  }
   XSync(dpy, False);
   for (i = 0; i < nclients; i++)
     free(clients[i]);
@@ -1232,14 +1290,52 @@ static void cleanup(void) {
   XCloseDisplay(dpy);
 }
 
+/* 等待 WM_DELETE_WINDOW 生效：窗口自行消失就收工，超时还没消失
+   （st 挂起 / 卡在退出流程 / 嵌在容器里忽略关闭消息）就强制摘掉它的 X 连接，
+   保证"确认关闭"之后标签一定会消失 */
+static void tick_kill(void) {
+  XWindowAttributes wa;
+  if (kill_pending_win == None)
+    return;
+  if (!XGetWindowAttributes(dpy, kill_pending_win, &wa)) {
+    kill_pending_win = None;
+    return;
+  }
+  if (kill_wait_ticks-- > 0)
+    return;
+  XKillClient(dpy, kill_pending_win);
+  kill_pending_win = None;
+}
+
 static void run(void) {
   XEvent ev;
+  fd_set fds;
+  struct timeval tv;
+  int xfd = ConnectionNumber(dpy), r;
   drawbar();
   newtab();
   while (running) {
-    XNextEvent(dpy, &ev);
-    if (handler[ev.type])
-      handler[ev.type](&ev);
+    while (XPending(dpy)) {
+      XNextEvent(dpy, &ev);
+      if (handler[ev.type])
+        handler[ev.type](&ev);
+      if (!running)
+        break;
+    }
+    if (!running)
+      break;
+    FD_ZERO(&fds);
+    FD_SET(xfd, &fds);
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000; /* 100ms，一个 tick */
+    r = select(xfd + 1, &fds, NULL, NULL, &tv);
+    if (r < 0) {
+      if (errno == EINTR)
+        continue;
+      die("stab: select:");
+    }
+    if (r == 0)
+      tick_kill();
   }
 }
 
@@ -1271,3 +1367,4 @@ int main(int argc, char **argv) {
   cleanup();
   return EXIT_SUCCESS;
 }
+
