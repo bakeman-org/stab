@@ -63,6 +63,8 @@ typedef struct {
   int tx, tw;
 } Client;
 
+typedef enum { CONF_NONE = 0, CONF_QUIT, CONF_CLOSE_TAB } ConfirmKind;
+
 static Display *dpy;
 static int scr;
 static Window root, win;
@@ -91,6 +93,12 @@ static float osd_font_scale;
 static float osd_eff = 1.0f;
 static float osd_scale = 2.0f;
 
+/* Confirmation dialog state */
+static ConfirmKind confirm_kind = CONF_NONE;
+static Window confirm_target = None;
+static Window confirm_win = None;
+static bool confirm_kb_grabbed = false;
+
 static void die(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -117,7 +125,7 @@ static void usage(void) {
   puts("  -h             显示帮助文档");
   puts("快捷键：");
   puts("  Ctrl+Shift+Return   新建标签，继承当前标签工作目录");
-  puts("  Ctrl+Shift+W        关闭当前标签");
+  puts("  Ctrl+Shift+W        关闭当前标签（弹出确认）");
   puts("  Ctrl+Tab            正向顺序切换标签");
   puts("  Ctrl+Shift+Tab      反向顺序切换标签");
   puts("  Ctrl+Shift+Left     左移当前标签");
@@ -126,8 +134,10 @@ static void usage(void) {
   puts("  Ctrl+Shift+/        弹出本帮助提示（OSD 面板）");
   puts("  Ctrl+Shift+= / -    放大 / 缩小 OSD 面板");
   puts("鼠标：");
-  puts("  点击标签栏标签：聚焦；中键点击：关闭标签");
+  puts("  点击标签栏标签：聚焦；中键点击：关闭标签（弹出确认）");
   puts("  滚轮上下：顺序切换标签");
+  puts("关闭窗口（WM 关闭按钮 / WM_DELETE_WINDOW）会弹出确认对话框。");
+  puts("对话框快捷键：y / Enter 确认，n / Esc 取消。");
 }
 
 static void *xmalloc(size_t n) {
@@ -230,6 +240,155 @@ static bool protodel(Window w) {
   }
   return ret;
 }
+
+/* --- Confirmation dialog helpers ------------------------------------- */
+
+static const char *confirm_msg(ConfirmKind kind) {
+  if (kind == CONF_QUIT)
+    return "Quit stab?  All tabs will be closed.";
+  if (nclients <= 1)
+    return "Close last tab?  stab will exit.";
+  return "Close this tab?  The session will be terminated.";
+}
+
+static const char *confirm_hint(void) {
+  return "y / Enter = confirm       n / Esc = cancel";
+}
+
+static void do_killtab_window(Window w) {
+  XEvent ev;
+  if (w == None)
+    return;
+  if (protodel(w)) {
+    memset(&ev, 0, sizeof ev);
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = w;
+    ev.xclient.message_type = a_wmprotocols;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = (long)a_wmdelete;
+    ev.xclient.data.l[1] = CurrentTime;
+    XSendEvent(dpy, w, False, NoEventMask, &ev);
+  } else {
+    XKillClient(dpy, w);
+  }
+}
+
+static void confirm_draw(void) {
+  const char *msg, *hint;
+  XftDraw *d;
+  XWindowAttributes wa;
+  int pad = 16, gap = 6, lh, w, h, y;
+
+  if (confirm_win == None || confirm_kind == CONF_NONE)
+    return;
+  XGetWindowAttributes(dpy, confirm_win, &wa);
+  w = wa.width;
+  h = wa.height;
+  msg = confirm_msg(confirm_kind);
+  hint = confirm_hint();
+  lh = font->ascent + font->descent + gap;
+
+  XSetForeground(dpy, gc, c_osd_bg.pixel);
+  XFillRectangle(dpy, confirm_win, gc, 0, 0, w, h);
+  XSetForeground(dpy, gc, c_sbg.pixel);
+  XSetLineAttributes(dpy, gc, 2, LineSolid, CapButt, JoinMiter);
+  XDrawRectangle(dpy, confirm_win, gc, 1, 1, w - 3, h - 3);
+  XSetLineAttributes(dpy, gc, 1, LineSolid, CapButt, JoinMiter);
+
+  d = XftDrawCreate(dpy, confirm_win, DefaultVisual(dpy, scr),
+                    DefaultColormap(dpy, scr));
+  y = (h - lh * 2) / 2 + font->ascent;
+  XftDrawStringUtf8(d, &c_osd_fg, font, pad, y, (const FcChar8 *)msg,
+                    (int)strlen(msg));
+  y += lh;
+  XftDrawStringUtf8(d, &c_dim, font, pad, y, (const FcChar8 *)hint,
+                    (int)strlen(hint));
+  XftDrawDestroy(d);
+  XFlush(dpy);
+}
+
+static void confirm_hide(void) {
+  confirm_kind = CONF_NONE;
+  confirm_target = None;
+  if (confirm_kb_grabbed) {
+    XUngrabKeyboard(dpy, CurrentTime);
+    confirm_kb_grabbed = false;
+  }
+  if (confirm_win != None) {
+    XUnmapWindow(dpy, confirm_win);
+    XFlush(dpy);
+  }
+}
+
+static void confirm_resolve(bool ok) {
+  ConfirmKind kind = confirm_kind;
+  Window target = confirm_target;
+  confirm_hide();
+  if (!ok)
+    return;
+  if (kind == CONF_QUIT) {
+    running = false;
+  } else if (kind == CONF_CLOSE_TAB) {
+    do_killtab_window(target);
+  }
+}
+
+static void confirm_show(ConfirmKind kind, Window target) {
+  const char *msg, *hint;
+  XSetWindowAttributes swa;
+  int pad = 16, gap = 6, lh, w, h, x, y, mw, hw;
+
+  confirm_kind = kind;
+  confirm_target = target;
+  msg = confirm_msg(kind);
+  hint = confirm_hint();
+  lh = font->ascent + font->descent + gap;
+  mw = textw(msg);
+  hw = textw(hint);
+  w = MAX(mw, hw) + pad * 2;
+  h = lh * 2 + pad * 2;
+  if (w > ww - 24)
+    w = ww - 24;
+  if (h > wh - bh - 16)
+    h = wh - bh - 16;
+  x = (ww - w) / 2;
+  y = bh + (wh - bh - h) / 2;
+  if (x < 8)
+    x = 8;
+  if (y < bh + 4)
+    y = bh + 4;
+
+  if (confirm_win == None) {
+    memset(&swa, 0, sizeof swa);
+    swa.override_redirect = True;
+    swa.background_pixel = c_osd_bg.pixel;
+    swa.event_mask = ExposureMask | KeyPressMask;
+    confirm_win = XCreateWindow(dpy, win, x, y, w, h, 0, CopyFromParent,
+                                InputOutput, CopyFromParent,
+                                CWOverrideRedirect | CWBackPixel | CWEventMask,
+                                &swa);
+  } else {
+    XMoveResizeWindow(dpy, confirm_win, x, y, w, h);
+  }
+  XMapRaised(dpy, confirm_win);
+  XSync(dpy, False);
+  if (!confirm_kb_grabbed) {
+    if (XGrabKeyboard(dpy, confirm_win, False, GrabModeAsync, GrabModeAsync,
+                      CurrentTime) == GrabSuccess)
+      confirm_kb_grabbed = true;
+  }
+  confirm_draw();
+  XRaiseWindow(dpy, confirm_win);
+  XFlush(dpy);
+}
+
+static void request_killtab(void) {
+  if (sel < 0 || confirm_kind != CONF_NONE)
+    return;
+  confirm_show(CONF_CLOSE_TAB, clients[sel]->win);
+}
+
+/* --- end confirmation dialog ---------------------------------------- */
 
 static pid_t shellpid(Client *c) {
   char path[64], buf[256];
@@ -345,7 +504,7 @@ static XftFont *osd_font_at(float s) {
 static void osd_show(void) {
   static const char *help[] = {
       "Ctrl+Shift+Return    new tab",
-      "Ctrl+Shift+W         close tab",
+      "Ctrl+Shift+W         close tab (confirm)",
       "Ctrl+Tab / Ctrl+Shift+Tab    cycle",
       "Ctrl+Shift+Left/Right        move",
       "Ctrl+1..9            jump",
@@ -529,6 +688,8 @@ static void focus(int i) {
   }
   if (show_osd && osd_win != None)
     XRaiseWindow(dpy, osd_win);
+  if (confirm_win != None && confirm_kind != CONF_NONE)
+    XRaiseWindow(dpy, confirm_win);
   drawbar();
 }
 
@@ -552,24 +713,6 @@ static void newtab(void) {
   }
   if (pid > 0 && npending < LEN(pending))
     pending[npending++] = pid;
-}
-
-static void killtab(void) {
-  XEvent ev;
-  if (sel < 0)
-    return;
-  if (protodel(clients[sel]->win)) {
-    memset(&ev, 0, sizeof ev);
-    ev.xclient.type = ClientMessage;
-    ev.xclient.window = clients[sel]->win;
-    ev.xclient.message_type = a_wmprotocols;
-    ev.xclient.format = 32;
-    ev.xclient.data.l[0] = (long)a_wmdelete;
-    ev.xclient.data.l[1] = CurrentTime;
-    XSendEvent(dpy, clients[sel]->win, False, NoEventMask, &ev);
-  } else {
-    XKillClient(dpy, clients[sel]->win);
-  }
 }
 
 static void cycle_tab(const Arg *arg) {
@@ -618,7 +761,7 @@ static void k_newtab(const Arg *a) {
 }
 static void k_killtab(const Arg *a) {
   (void)a;
-  killtab();
+  request_killtab();
 }
 static void k_cycle(const Arg *a) { cycle_tab(a); }
 static void k_movetab(const Arg *a) { movetab(a); }
@@ -677,11 +820,24 @@ static void keypress(const XEvent *e) {
   KeySym hi = XkbKeycodeToKeysym(dpy, ev->keycode, 0, 1);
   unsigned int raw = ev->state;
   unsigned int st = CLEAN(raw);
+  size_t i;
+
+  /* Confirmation dialog is modal: all keys go to it while active. */
+  if (confirm_kind != CONF_NONE) {
+    if (lo == XK_y || hi == XK_y || lo == XK_Y || hi == XK_Y ||
+        lo == XK_Return || hi == XK_Return ||
+        lo == XK_KP_Enter || hi == XK_KP_Enter)
+      confirm_resolve(true);
+    else if (lo == XK_n || hi == XK_n || lo == XK_N || hi == XK_N ||
+             lo == XK_Escape || hi == XK_Escape)
+      confirm_resolve(false);
+    return;
+  }
+
 #if VERBOSE_KEYS
   fprintf(stderr, "stab key: raw=0x%x clean=0x%x keysym=%lu/%lu symname=%s\n",
           raw, st, (unsigned long)lo, (unsigned long)hi, XKeysymToString(lo));
 #endif
-  size_t i;
   for (i = 0; i < LEN(keys); i++)
     if ((keys[i].keysym == lo || keys[i].keysym == hi) &&
         CLEAN(keys[i].mod) == st) {
@@ -750,6 +906,9 @@ static void manage(Window w) {
 static void unmanage(int i) {
   if (i < 0 || i >= nclients)
     return;
+  /* If the tab we were asking to close disappears on its own, cancel dialog. */
+  if (confirm_kind == CONF_CLOSE_TAB && clients[i]->win == confirm_target)
+    confirm_hide();
   free(clients[i]);
   if (nclients > 1) {
     memmove(&clients[i], &clients[i + 1], (nclients - i - 1) * sizeof *clients);
@@ -783,6 +942,8 @@ static void buttonpress(const XEvent *e) {
   const XButtonPressedEvent *ev = &e->xbutton;
   Arg a;
   int i;
+  if (confirm_kind != CONF_NONE)
+    return;
   if (ev->window != win || ev->y > bh)
     return;
   if (ev->button == Button4 || ev->button == Button5) {
@@ -795,8 +956,8 @@ static void buttonpress(const XEvent *e) {
       if (ev->button == Button1)
         focus(i);
       else if (ev->button == Button2) {
-        focus(i);
-        killtab();
+        if (confirm_kind == CONF_NONE)
+          confirm_show(CONF_CLOSE_TAB, clients[i]->win);
       }
       break;
     }
@@ -806,8 +967,11 @@ static void buttonpress(const XEvent *e) {
 static void clientmsg(const XEvent *e) {
   const XClientMessageEvent *ev = &e->xclient;
   if (ev->window == win && ev->format == 32 &&
-      ev->data.l[0] == (long)a_wmdelete)
-    running = false;
+      ev->data.l[0] == (long)a_wmdelete) {
+    /* Instead of quitting immediately, show a confirmation dialog. */
+    if (confirm_kind == CONF_NONE)
+      confirm_show(CONF_QUIT, None);
+  }
 }
 
 static void confignotify(const XEvent *e) {
@@ -825,6 +989,8 @@ static void confignotify(const XEvent *e) {
   drawbar();
   if (show_osd)
     osd_show();
+  if (confirm_kind != CONF_NONE)
+    confirm_show(confirm_kind, confirm_target);
 }
 
 static void configrequest(const XEvent *e) {
@@ -836,7 +1002,8 @@ static void configrequest(const XEvent *e) {
 
 static void createnotify(const XEvent *e) {
   const XCreateWindowEvent *ev = &e->xcreatewindow;
-  if (ev->window == win || ev->window == osd_win || ev->override_redirect)
+  if (ev->window == win || ev->window == osd_win || ev->window == confirm_win ||
+      ev->override_redirect)
     return;
   if (getclient(ev->window) < 0)
     manage(ev->window);
@@ -855,6 +1022,11 @@ static void expose(const XEvent *e) {
   if (ev->window == osd_win) {
     if (show_osd)
       osd_show();
+    return;
+  }
+  if (ev->window == confirm_win) {
+    if (confirm_kind != CONF_NONE)
+      confirm_draw();
     return;
   }
   if (ev->count == 0 && ev->window == win)
@@ -1048,6 +1220,12 @@ static void cleanup(void) {
     XftFontClose(dpy, osd_font);
   if (osd_win != None)
     XDestroyWindow(dpy, osd_win);
+  if (confirm_kb_grabbed) {
+    XUngrabKeyboard(dpy, CurrentTime);
+    confirm_kb_grabbed = false;
+  }
+  if (confirm_win != None)
+    XDestroyWindow(dpy, confirm_win);
   XFreePixmap(dpy, pm);
   XFreeGC(dpy, gc);
   XDestroyWindow(dpy, win);
