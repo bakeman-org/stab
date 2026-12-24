@@ -1,0 +1,6 @@
+1. when I run stab by mod + return, the root name should be stab instead of st
+2. the path I draw along side on st instance let it not be so right, centerial current work path at title I guess, because I don't want to hide as ...
+3. make the st container itself can do zoom in zoom out for each tab by stab as well, not only for helper panel
+even though st itself can do this already because I patch resize but I also want the stab can control st's zoom btw.
+as I place stxlua project folder here which is my deployed st version, you can take some idea from that
+4. make st instance splitable ? like vscode split left right up down, can I do this ? split prefix leader key is ctrl + \(back slash) + arrow key to split which direction
