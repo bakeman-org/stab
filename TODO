@@ -18,3 +18,5 @@ UI enhance
 5. should add a click guesture to focus on which split view, because modern terminal emulator does that
 6. ctrl + shift + w to close tab panel, for example I has three panels, I navigate to the third panel, and use ctrl + shift + w to close,
 the indicator will navigate to the first panel, what I expect is shouldn't it be right to left direction? fix here
+7. check screenshot at ~/Pictures/Screenshots btw
+8. make the stab new tab count is less than 10 by custom max tab page count macro, because so far, the tab page count is nothing limit it will cause so many tab pages
