@@ -1218,20 +1218,46 @@ static void layout_hide(Tab *t) {
     layout_node(t->root, 0, bh, ww, wh - bh, false);
 }
 
-/* --- stab-controlled zoom (uses st's alt+= / alt+- / alt+0 shortcuts) -- */
+/* --- stab-controlled zoom (stxlua: alt+=/-/0; original st: Ctrl+Shift+PgUp/PgDn/Home) --- */
+
+static bool is_original_st(Window w) {
+  XClassHint ch = {0};
+  bool orig = false;
+  if (XGetClassHint(dpy, w, &ch) == Success) {
+    if (ch.res_class && strcmp(ch.res_class, "st"))
+      orig = true;
+    if (ch.res_name)
+      XFree(ch.res_name);
+    if (ch.res_class)
+      XFree(ch.res_class);
+  }
+  return orig;
+}
 
 static void send_zoom_key(Window w, int kind) {
   XEvent ev;
   KeySym ks;
   KeyCode kc;
+  unsigned int state;
   if (w == None)
     return;
-  if (kind == 0)
-    ks = XK_0; /* zoom_reset */
-  else if (kind > 0)
-    ks = XK_equal; /* zoom +1 */
-  else
-    ks = XK_minus; /* zoom -1 */
+  if (is_original_st(w)) {
+    state = ControlMask | ShiftMask;
+    if (kind == 0)
+      ks = XK_Home; /* zoomreset */
+    else if (kind > 0)
+      ks = XK_Prior; /* zoom +1 */
+    else
+      ks = XK_Next; /* zoom -1 */
+  } else {
+    state = Mod1Mask;
+    if (kind == 0)
+      ks = XK_0; /* zoom_reset */
+    else if (kind > 0)
+      ks = XK_equal; /* zoom +1 */
+    else
+      ks = XK_minus; /* zoom -1 */
+  }
   kc = XKeysymToKeycode(dpy, ks);
   if (!kc)
     return;
@@ -1241,7 +1267,7 @@ static void send_zoom_key(Window w, int kind) {
   ev.xkey.window = w;
   ev.xkey.root = root;
   ev.xkey.time = CurrentTime;
-  ev.xkey.state = Mod1Mask;
+  ev.xkey.state = state;
   ev.xkey.keycode = kc;
   ev.xkey.same_screen = True;
   XSendEvent(dpy, w, False, KeyPressMask, &ev);
@@ -1727,7 +1753,8 @@ static void manage(Window w) {
   npending--;
   if (!p.node || p.node->c)
     return;
-  XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
+  XSelectInput(dpy, w,
+               PropertyChangeMask | StructureNotifyMask | EnterWindowMask);
   grab_client_buttons(w);
   c = xmalloc(sizeof *c);
   memset(c, 0, sizeof *c);
@@ -1899,6 +1926,19 @@ static void close_wholetab(Tab *t) {
 
 /* 窗口被销毁/取消映射时同步标签栏 */
 static void unmanage(Window w) { remove_client(getclient(w)); }
+
+/* 鼠标移入窗格即聚焦，不用先点击 */
+static void enternotify(const XEvent *e) {
+  const XCrossingEvent *ev = &e->xcrossing;
+  Client *c;
+  if (ev->window == win || ev->detail == NotifyInferior)
+    return;
+  if (confirm_kind != CONF_NONE || split_leader || sel < 0)
+    return;
+  c = getclient(ev->window);
+  if (c && c->tab == tabs[sel] && c != tabs[sel]->active)
+    focus(c);
+}
 
 static void buttonpress(const XEvent *e) {
   const XButtonPressedEvent *ev = &e->xbutton;
@@ -2085,6 +2125,7 @@ static void (*handler[LASTEvent])(const XEvent *) = {
     [ConfigureRequest] = configrequest,
     [CreateNotify] = createnotify,
     [DestroyNotify] = destroynotify,
+    [EnterNotify] = enternotify,
     [Expose] = expose,
     [FocusIn] = focusin,
     [KeyPress] = keypress,

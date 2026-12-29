@@ -48,6 +48,8 @@ typedef struct {
   char cmd[256];
   bool mapped;
   bool direct;
+  bool exited;
+  int exit_code;
 } Tab;
 
 typedef struct {
@@ -76,6 +78,7 @@ static int ncmds;
 static Window kill_win = None;
 static int kill_ticks;
 static bool running = true;
+static volatile sig_atomic_t got_sigchld;
 static int (*xerrorxlib)(Display *, XErrorEvent *);
 
 static void die(const char *fmt, ...) {
@@ -104,6 +107,9 @@ static void usage(void) {
   puts("keys: Ctrl+Tab / Ctrl+Shift+Tab cycle, Ctrl+1..9 jump,");
   puts("      Ctrl+Shift+Return new shell tab, Ctrl+Shift+W close tab");
   puts("mouse: click tab to focus, middle-click to close, wheel to cycle");
+  puts("example: gtab -c \"btop\" -c \"htop\"");
+  puts("         gtab -c \"../original-st/st\" -c \"../stxlua/st\"");
+  puts("no -c: prints this help and exits (does not start a shell)");
 }
 
 static void *xmalloc(size_t n) {
@@ -344,6 +350,31 @@ static void drawtext(int x, int y, int w, int h, const char *s,
   XftDrawDestroy(d);
 }
 
+static void draw_pane_status(void) {
+  XftDraw *d;
+  char msg[400];
+  int w, x, y;
+  if (sel < 0 || tabs[sel]->win != None)
+    return;
+  XSetForeground(dpy, gc, c_border.pixel);
+  XFillRectangle(dpy, win, gc, 0, bh, ww, wh - bh);
+  if (tabs[sel]->exited)
+    snprintf(msg, sizeof msg, "%s  (exited: status %d)", tabs[sel]->cmd,
+             tabs[sel]->exit_code);
+  else
+    snprintf(msg, sizeof msg, "%s  (waiting for window...)", tabs[sel]->cmd);
+  w = textw(msg);
+  x = (ww - w) / 2;
+  if (x < 10)
+    x = 10;
+  y = bh + (wh - bh + font->ascent - font->descent) / 2;
+  d = XftDrawCreate(dpy, win, DefaultVisual(dpy, scr),
+                    DefaultColormap(dpy, scr));
+  XftDrawStringUtf8(d, &c_dim, font, x, y, (const FcChar8 *)msg,
+                    (int)strlen(msg));
+  XftDrawDestroy(d);
+}
+
 static void drawbar(void) {
   char label[320], title[320];
   XSetForeground(dpy, gc, c_bar.pixel);
@@ -361,7 +392,11 @@ static void drawbar(void) {
       for (char *p = cmd; *p; p++)
         if (*p == '\n' || *p == '\r')
           *p = ' ';
-      snprintf(label, sizeof label, "[%d %s]", i + 1, cmd);
+      if (tabs[i]->exited)
+        snprintf(label, sizeof label, "[%d %s (exit %d)]", i + 1, cmd,
+                 tabs[i]->exit_code);
+      else
+        snprintf(label, sizeof label, "[%d %s]", i + 1, cmd);
       drawtext(colx, 0, cw, rowh, label,
                i == sel ? &c_sfg : &c_tfg, i == sel ? &c_sbg : &c_tbg, true);
       if (i < ntabs - 1) {
@@ -379,6 +414,7 @@ static void drawbar(void) {
     xsettitle("gtab");
   }
   XCopyArea(dpy, pm, win, gc, 0, 0, ww, bh, 0, 0);
+  draw_pane_status();
   XFlush(dpy);
 }
 
@@ -584,10 +620,37 @@ static void manage(Window w) {
   attach_window(w, slot, pid);
 }
 
+static pid_t proc_ppid(pid_t pid) {
+  char path[64], buf[512], state;
+  FILE *f;
+  char *rp;
+  int ppid = 0;
+  snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+  if (!(f = fopen(path, "r")))
+    return 0;
+  if (!fgets(buf, sizeof buf, f)) {
+    fclose(f);
+    return 0;
+  }
+  fclose(f);
+  rp = strrchr(buf, ')');
+  if (!rp || sscanf(rp + 2, "%c %d", &state, &ppid) != 2)
+    return 0;
+  return (pid_t)ppid;
+}
+
 static bool same_pgroup(pid_t pid, pid_t leader) {
+  int depth;
   if (pid <= 0 || leader <= 0)
     return false;
-  return pid == leader || getpgid(pid) == leader;
+  if (pid == leader || getpgid(pid) == leader)
+    return true;
+  for (depth = 0; depth < 8 && pid > 1; depth++) {
+    pid = proc_ppid(pid);
+    if (pid == leader)
+      return true;
+  }
+  return false;
 }
 
 /* Top-level windows of directly spawned X11 commands, caught on root. */
@@ -810,11 +873,12 @@ static void destroynotify(const XEvent *e) {
     }
 }
 
+static void expose(const XEvent *e);
 static void (*handler[LASTEvent])(const XEvent *) = {
     [ButtonPress] = buttonpress,      [ClientMessage] = clientmsg,
     [ConfigureNotify] = confignotify, [CreateNotify] = createnotify,
     [DestroyNotify] = destroynotify,  [MapRequest] = maprequest,
-    [KeyPress] = keypress,
+    [KeyPress] = keypress,            [Expose] = expose,
 };
 
 static int xerror(Display *d, XErrorEvent *ee) {
@@ -826,6 +890,56 @@ static int xerror(Display *d, XErrorEvent *ee) {
   fprintf(stderr, "gtab: xerror: request=%d error=%d\n", ee->request_code,
           ee->error_code);
   return xerrorxlib(d, ee);
+}
+
+static void sigchld_handler(int sig) {
+  (void)sig;
+  got_sigchld = 1;
+}
+
+static void note_exit_slot(int slot, int status) {
+  int code;
+  if (slot < 0 || slot >= ntabs || tabs[slot]->win != None)
+    return;
+  code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  tabs[slot]->exited = true;
+  tabs[slot]->exit_code = code;
+  fprintf(stderr, "gtab: tab %d (%s) failed: exited with status %d\n", slot + 1,
+          tabs[slot]->cmd, code);
+  drawbar();
+}
+
+static void reap_children(void) {
+  int status, i, slot;
+  pid_t pid;
+  if (!got_sigchld)
+    return;
+  got_sigchld = 0;
+  while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    slot = -1;
+    for (i = 0; i < npending; i++)
+      if (pending[i].pid == pid) {
+        slot = pending[i].slot;
+        memmove(&pending[i], &pending[i + 1],
+                (npending - i - 1) * sizeof pending[0]);
+        npending--;
+        break;
+      }
+    if (slot >= 0) {
+      note_exit_slot(slot, status);
+      continue;
+    }
+    for (i = 0; i < ntabs; i++)
+      if (tabs[i]->pid == pid && tabs[i]->win == None) {
+        note_exit_slot(i, status);
+        break;
+      }
+  }
+}
+
+static void expose(const XEvent *e) {
+  (void)e;
+  drawbar();
 }
 
 static void setup(const char *geometry) {
@@ -910,11 +1024,9 @@ static void setup(const char *geometry) {
   pm = XCreatePixmap(dpy, root, ww, wh, DefaultDepth(dpy, scr));
   gc = XCreateGC(dpy, root, 0, NULL);
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_NOCLDSTOP | SA_NOCLDWAIT | SA_RESTART;
-  sa.sa_handler = SIG_IGN;
+  sa.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+  sa.sa_handler = sigchld_handler;
   sigaction(SIGCHLD, &sa, NULL);
-  while (waitpid(-1, NULL, WNOHANG) > 0)
-    ;
 }
 
 static void cleanup(void) {
@@ -966,18 +1078,27 @@ int main(int argc, char **argv) {
     } else
       die("usage: gtab [-g geometry] [-t terminal] [-c command]... [-v] [-h]\n");
   }
-  setup(geometry);
   if (ncmds == 0) {
-    const char *sh = getenv("SHELL");
-    newtab(sh && *sh ? sh : "/bin/sh");
-  } else {
-    for (int i = 0; i < ncmds; i++)
-      newtab(cmds[i]);
+    usage();
+    return EXIT_SUCCESS;
   }
+  for (int i = 0; i < ncmds; i++) {
+    const char *p = cmds[i];
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (!*p) {
+      fprintf(stderr, "gtab: -c #%d: empty command\n", i + 1);
+      return EXIT_FAILURE;
+    }
+  }
+  setup(geometry);
+  for (int i = 0; i < ncmds; i++)
+    newtab(cmds[i]);
   while (running) {
     fd_set fds;
     struct timeval tv = {0, 100000};
     int xfd = ConnectionNumber(dpy);
+    reap_children();
     while (XPending(dpy)) {
       XEvent ev;
       XNextEvent(dpy, &ev);
