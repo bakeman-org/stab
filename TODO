@@ -1,23 +1,5 @@
-[x] 1. the different st instance should has its own zoom level, don't change one,
-change global all
-[x] 2. the split view, it should suppose to be some sort of another tab page, because current
-when I exit on one splited st instance, all st exit, and quit stab, not expect
-[x] 3. splited can not focus original anymore, and here is the generic idea
+# todo, bake version file for stab as well
 
-[tab1]            [tab2]
- |tab1 its own       |tab2 its own
-[split1][split2]  [split3][split4]
-[x] 4. and when I do two tab page, I use ctrl + shift + w to close one tab, but now it close all and quit splitable
+[x] 1. now to original st select content by mouse ability is gone, need to fix at this fork
+[x] 2. bake VERSION file into stab as well (multi-line, shown by -v / -h)
 
-
-UI enhance
-[x] 1. it take up too much space at header, one it first load tab, two it then load path, there what the hell is this bar(kind of mess), I don't want to take up too much space and you put all the slops into together make UI compact to suppose to show more things
-[x] 2. when I do ctrl + \, can I do like emacs which key stuff on ui to hint user what is avalible keys at next stuff by osd(the helper info panel) as well
-[x] 3. and the color theme schema I don't like it, make it tsoding like emacs gruber darker theme style color on stab
-[x] 4. the split down and split up view seems no border line stuff(enhance this)
-[x] 5. should add a click guesture to focus on which split view, because modern terminal emulator does that
-[x] 6. ctrl + shift + w to close tab panel, for example I has three panels, I navigate to the third panel, and use ctrl + shift + w to close,
-the indicator will navigate to the first panel, what I expect is shouldn't it be right to left direction? fix here
-[x] 7. check screenshot at ~/Pictures/Screenshots btw
-[x] 8. make the stab new tab count is less than 10 by custom max tab page count macro, because so far, the tab page count is nothing limit it will cause so many tab pages
-[x] 9. check current folder Screenshots btw

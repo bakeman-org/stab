@@ -1,4 +1,5 @@
 stab
+version.h
 stxlua/
 original-st/
 *.png

@@ -28,7 +28,7 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) < (b) ? (b) : (a))
 #define CLEAN(m) ((m) & ~(numlock | LockMask))
-#define VERSION "0.4"
+#include "version.h"
 
 #define XEMBED_EMBEDDED_NOTIFY 0
 #define XEMBED_FOCUS_IN 1
@@ -190,7 +190,7 @@ static void die(const char *fmt, ...) {
 }
 
 static void usage(void) {
-  puts("stab - 带标签页和分屏的 st 容器");
+  printf("stab - 带标签页和分屏的 st 容器 (%s)\n", VERSION);
   puts("用法：");
   puts("  stab [选项]");
   puts("选项：");
@@ -1686,12 +1686,13 @@ static void updatetitle(Client *c) {
   drawbar();
 }
 
-/* 在 st 子窗口上登记被动按键抓取：点击分屏内容即可切换焦点，
-   GrabModeAsync 保证选择/粘贴等原有鼠标行为照常传给 st。 */
+/* 在 st 子窗口上登记被动按键抓取：点击分屏内容即可切换焦点。
+   GrabModeSync + ReplayPointer 让 ButtonPress 及随后的拖拽/释放事件原样重放给 st，
+   不会吞掉 st 的鼠标选择复制。 */
 static void grab_client_buttons(Window w) {
   int b;
   for (b = Button1; b <= Button3; b++)
-    XGrabButton(dpy, b, AnyModifier, w, False, ButtonPressMask, GrabModeAsync,
+    XGrabButton(dpy, b, AnyModifier, w, False, ButtonPressMask, GrabModeSync,
                 GrabModeAsync, None, None);
 }
 
@@ -1907,11 +1908,15 @@ static void buttonpress(const XEvent *e) {
     osd_hide();
   if (confirm_kind != CONF_NONE || split_leader)
     return;
-  /* 点击窗格内容区：聚焦该分屏，事件同时照常交给 st 处理选择/粘贴 */
+  /* 点击窗格内容区：聚焦该分屏后把按键重放给 st，
+     保证原有鼠标拖拽选择、双击选词、中键粘贴全部照常工作 */
   if (ev->window != win) {
     Client *c = getclient(ev->window);
-    if (c && sel >= 0 && c->tab == tabs[sel] && c != tabs[sel]->active)
+    if (c && confirm_kind == CONF_NONE && !split_leader && sel >= 0 &&
+        c->tab == tabs[sel] && c != tabs[sel]->active)
       focus(c);
+    XAllowEvents(dpy, ReplayPointer, CurrentTime);
+    XFlush(dpy);
     return;
   }
   if (ev->y > bh)

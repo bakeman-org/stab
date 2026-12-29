@@ -1,7 +1,0 @@
-make a generic tabbed container for running any specific programs
-like 
-gtab -c "command will run, like btop whatever", it tabbed over there
-gtab -c "command1, no matter shell command or path to program" -c "command2" -c "command3"
-
-make them into tabbed layout, this is for generic tabbed container
-

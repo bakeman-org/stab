@@ -1,0 +1,13 @@
+todo & bug
+[x] the gtab is still bug, I run this gtab itself will not launch anything unless you pass -c for command running
+    fixed: set sel=0 on first tab creation; place() no longer reads tabs[-1] and hides the window
+[x] and I do gtab -c "btop" -c "kdeconnect-app"
+    it should suppose to be like stab to make btop and kdeconnect-app to tabbed layout as into the gtab container window, but kdeconnect-app is out of scope, so my idea is to make gtab -c running any command will display at the same groups by tabbed layout.
+    fixed: TUI/shell commands run in embedded -t terminal; X11 programs are spawned directly and reparented into tabs
+[x] and check this
+    ./gtab  -c "../original-st/st" -c "../stxlua/st"
+    X connection to :0 broken (explicit kill or server shutdown).
+    fixed: st commands are no longer nested inside another st; pending slot bookkeeping and tab switching/closing corrected
+    see screenshot at gtab folder as well
+[x] and bake version file as well
+    fixed: gtab/VERSION baked into version.h via build.sh (multi-line supported), shown by -v / -h
