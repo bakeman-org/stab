@@ -11,12 +11,13 @@ when I exit on one splited st instance, all st exit, and quit stab, not expect
 
 
 UI enhance
-1. it take up too much space at header, one it first load tab, two it then load path, there what the hell is this bar(kind of mess), I don't want to take up too much space and you put all the slops into together make UI compact to suppose to show more things
-2. when I do ctrl + \, can I do like emacs which key stuff on ui to hint user what is avalible keys at next stuff by osd(the helper info panel) as well
-3. and the color theme schema I don't like it, make it tsoding like emacs gruber darker theme style color on stab
-4. the split down and split up view seems no border line stuff(enhance this)
-5. should add a click guesture to focus on which split view, because modern terminal emulator does that
-6. ctrl + shift + w to close tab panel, for example I has three panels, I navigate to the third panel, and use ctrl + shift + w to close,
+[x] 1. it take up too much space at header, one it first load tab, two it then load path, there what the hell is this bar(kind of mess), I don't want to take up too much space and you put all the slops into together make UI compact to suppose to show more things
+[x] 2. when I do ctrl + \, can I do like emacs which key stuff on ui to hint user what is avalible keys at next stuff by osd(the helper info panel) as well
+[x] 3. and the color theme schema I don't like it, make it tsoding like emacs gruber darker theme style color on stab
+[x] 4. the split down and split up view seems no border line stuff(enhance this)
+[x] 5. should add a click guesture to focus on which split view, because modern terminal emulator does that
+[x] 6. ctrl + shift + w to close tab panel, for example I has three panels, I navigate to the third panel, and use ctrl + shift + w to close,
 the indicator will navigate to the first panel, what I expect is shouldn't it be right to left direction? fix here
-7. check screenshot at ~/Pictures/Screenshots btw
-8. make the stab new tab count is less than 10 by custom max tab page count macro, because so far, the tab page count is nothing limit it will cause so many tab pages
+[x] 7. check screenshot at ~/Pictures/Screenshots btw
+[x] 8. make the stab new tab count is less than 10 by custom max tab page count macro, because so far, the tab page count is nothing limit it will cause so many tab pages
+[x] 9. check current folder Screenshots btw

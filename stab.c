@@ -37,18 +37,23 @@
 #define SPLIT_H 0 /* left | right */
 #define SPLIT_V 1 /* top / bottom */
 
+#define MAX_TABS 9   /* keep tab count under 10 (Ctrl+1..9) */
+#define PANE_GAP 2   /* visible border between adjacent panes */
+#define PANE_CHIP_W 36 /* width of one pane chip in the header */
+
+/* Gruber Darker (tsoding / rexim Emacs theme) palette */
 static const char *fontname = "monospace:size=10";
-static const char *col_bg = "#1e1e2e";
-static const char *col_bar = "#181825";
-static const char *col_tabfg = "#cdd6f4";
-static const char *col_tabbg = "#313244";
-static const char *col_selfg = "#11111b";
-static const char *col_selbg = "#89b4fa";
-static const char *col_urgfg = "#11111b";
-static const char *col_urgbg = "#f38ba8";
-static const char *col_dim = "#7f849c";
-static const char *col_osd_bg = "#11111b";
-static const char *col_osd_fg = "#cdd6f4";
+static const char *col_border = "#453d41"; /* pane separator / header bottom */
+static const char *col_bar = "#101010";
+static const char *col_tabfg = "#e4e4ef";
+static const char *col_tabbg = "#282828";
+static const char *col_selfg = "#181818";
+static const char *col_selbg = "#ffdd33";
+static const char *col_urgfg = "#181818";
+static const char *col_urgbg = "#f43841";
+static const char *col_dim = "#95a99f";
+static const char *col_osd_bg = "#181818";
+static const char *col_osd_fg = "#f4f4ff";
 
 #define MOD ControlMask
 
@@ -124,14 +129,14 @@ static Window root, win;
 static int wx, wy, ww = 1000, wh = 700, rowh, bh;
 static unsigned int numlock;
 static XftFont *font;
-static XftColor c_bg, c_bar, c_tfg, c_tbg, c_sfg, c_sbg, c_urgfg, c_urgbg,
+static XftColor c_border, c_bar, c_tfg, c_tbg, c_sfg, c_sbg, c_urgfg, c_urgbg,
     c_dim, c_osd_bg, c_osd_fg;
 static GC gc;
 static Pixmap pm;
 static Atom a_xembed, a_wmprotocols, a_wmdelete, a_netname, a_netstate,
     a_fullscreen, a_netpid;
 static Tab **tabs;
-static int ntabs, sel = -1, lastsel = -1;
+static int ntabs, sel = -1;
 static bool running = true;
 static int (*xerrorxlib)(Display *, XErrorEvent *);
 static Pending pending[64];
@@ -142,13 +147,17 @@ static char last_wmtitle[PATH_MAX + 16];
 static PaneCell *cells;
 static int ncells, capcells;
 
-static bool show_osd = false;
+typedef enum { OSD_NONE, OSD_HELP, OSD_LEADER, OSD_NOTICE } OsdMode;
+
+static OsdMode osd_mode = OSD_NONE;
 static Window osd_win = None;
 static XftFont *osd_font;
 static bool osd_font_owned;
 static float osd_font_scale;
 static float osd_eff = 1.0f;
 static float osd_scale = 1.0f;
+static int osd_notice_ticks;
+static char osd_notice_msg[160];
 
 /* Confirmation dialog state */
 static ConfirmKind confirm_kind = CONF_NONE;
@@ -191,21 +200,21 @@ static void usage(void) {
   puts("  -v             打印版本");
   puts("  -h             显示帮助文档");
   puts("快捷键：");
-  puts("  Ctrl+Shift+Return   新建标签，继承当前标签工作目录");
+  puts("  Ctrl+Shift+Return   新建标签（最多 9 个），继承当前标签工作目录");
   puts("  Ctrl+Shift+W        关闭当前标签及其所有分屏（弹出确认）");
   puts("  Ctrl+Tab            正向顺序切换标签");
   puts("  Ctrl+Shift+Tab      反向顺序切换标签");
   puts("  Ctrl+Shift+Left     左移当前标签");
   puts("  Ctrl+Shift+Right    右移当前标签");
   puts("  Ctrl+1 ~ Ctrl+9     直接跳到第 1~9 号标签");
-  puts("  Ctrl+\\ + 方向键     向左/右/上/下分屏（分屏前缀键）");
+  puts("  Ctrl+\\ + 方向键     向左/右/上/下分屏（分屏前缀键，OSD 提示可用键）");
   puts("  Ctrl+Alt+方向键     聚焦对应方向的窗格");
   puts("  Ctrl+Shift+= / -    放大 / 缩小当前 st 实例字号及帮助面板");
   puts("  Ctrl+Shift+0        重置当前 st 实例字号及帮助面板缩放");
   puts("  Ctrl+Shift+/        弹出本帮助提示（OSD 面板）");
   puts("鼠标：");
-  puts("  点击标签行：切换标签；点击窗格行：直接聚焦该窗格");
-  puts("  中键点击标签：关闭整个标签；中键点击窗格：关闭该窗格（均弹出确认）");
+  puts("  点击标签：切换标签；点击窗格内容或窗格按钮：聚焦该窗格");
+  puts("  中键点击标签：关闭整个标签；中键点击窗格按钮：关闭该窗格（均弹出确认）");
   puts("  滚轮上下：顺序切换标签");
   puts("窗口标题固定以 stab 开头，居中标出当前工作目录（不省略为 ...）。");
   puts("关闭窗口（WM 关闭按钮 / WM_DELETE_WINDOW）会弹出确认对话框。");
@@ -448,6 +457,8 @@ static bool protodel(Window w) {
 /* --- Confirmation dialog helpers ------------------------------------- */
 
 static void drawbar(void);
+static void osd_hide(void);
+static void osd_show_leader(void);
 static void remove_client(Client *c);
 static void close_wholetab(Tab *t);
 static Client *firstclient(Node *n);
@@ -662,6 +673,8 @@ static void leader_end(void) {
     XUngrabKeyboard(dpy, CurrentTime);
     leader_kb_grabbed = false;
   }
+  if (osd_mode == OSD_LEADER)
+    osd_hide();
   drawbar();
 }
 
@@ -680,6 +693,7 @@ static void leader_begin(void) {
       nanosleep(&ts, NULL);
     }
   }
+  osd_show_leader();
   drawbar();
 }
 
@@ -753,7 +767,7 @@ static void drawtext(int x, int y, int w, int h, const char *s,
   const char *ell = "...";
   XftDraw *d;
   XRectangle r;
-  int len, ty;
+  int len, ty, avail;
   if (w <= 0 || h <= 0)
     return;
   r.x = (short)x;
@@ -767,8 +781,12 @@ static void drawtext(int x, int y, int w, int h, const char *s,
   len = (int)strlen(s);
   if (len > (int)sizeof buf - 4)
     len = (int)sizeof buf - 4;
-  while (len > 0 && textwn(s, len) > w - 10)
+  avail = w - 10 - (ellipsis ? textw(ell) : 0);
+  while (len > 0 && textwn(s, len) > avail) {
     len--;
+    while (len > 0 && (s[len] & 0xC0) == 0x80)
+      len--;
+  }
   if (len == 0)
     return;
   memcpy(buf, s, len);
@@ -781,49 +799,6 @@ static void drawtext(int x, int y, int w, int h, const char *s,
   d = XftDrawCreate(dpy, pm, DefaultVisual(dpy, scr),
                     DefaultColormap(dpy, scr));
   XftDrawStringUtf8(d, fg, font, x + 5, ty, (const FcChar8 *)buf, len);
-  XftDrawDestroy(d);
-}
-
-/* 居中绘制一行标题；放不下时按路径段/字符从左侧裁掉，绝不追加 "..." */
-static void drawcentered(int x, int y, int cw, int h, const char *s,
-                         XftColor *fg, XftColor *bg) {
-  char buf[1024];
-  const char *p = s;
-  int w, len;
-  XftDraw *d;
-  XSetForeground(dpy, gc, bg->pixel);
-  XFillRectangle(dpy, pm, gc, x, y, cw, h);
-  if (!s || !*s || cw <= 20)
-    return;
-  w = textw(s);
-  if (w > cw - 20) {
-    /* 优先按路径分段裁掉开头，保留最有意义的尾部；不加省略号 */
-    while (*p) {
-      const char *slash = strchr(p + 1, '/');
-      if (!slash || textw(slash) > cw - 20)
-        break;
-      p = slash;
-    }
-    len = (int)strlen(p);
-    while (len > 0 && textwn(p, len) > cw - 20) {
-      p++;
-      while (*p && (*p & 0xC0) == 0x80)
-        p++;
-      len = (int)strlen(p);
-    }
-  } else {
-    len = (int)strlen(p);
-  }
-  if (len > (int)sizeof buf)
-    len = (int)sizeof buf;
-  memcpy(buf, p, len);
-  buf[len] = '\0';
-  w = textw(buf);
-  d = XftDrawCreate(dpy, pm, DefaultVisual(dpy, scr),
-                    DefaultColormap(dpy, scr));
-  XftDrawStringUtf8(d, fg, font, x + (cw - w) / 2,
-                    y + (h + font->ascent - font->descent) / 2,
-                    (const FcChar8 *)buf, len);
   XftDrawDestroy(d);
 }
 
@@ -850,38 +825,38 @@ static XftFont *osd_font_at(float s) {
   return osd_font;
 }
 
-static void osd_show(void) {
-  static const char *help[] = {
-      "Ctrl+Shift+Return    new tab",
-      "Ctrl+Shift+W         close tab (all its panes)",
-      "Ctrl+Tab / Ctrl+Shift+Tab    cycle tabs",
-      "Ctrl+Shift+Left/Right        move tab",
-      "Ctrl+1..9            jump to tab",
-      "Ctrl+\\ + Arrow       split left/right/up/down",
-      "Ctrl+Alt+Arrow       focus neighbor pane",
-      "Ctrl+Shift+= / -     zoom current st + panel",
-      "Ctrl+Shift+0         reset current st zoom",
-      "Ctrl+Shift+?         toggle this panel",
-  };
-  char title[64];
+/* OSD helper: both the full help panel and the emacs-style which-key panel
+   for Ctrl+\ use the same window, so there is only one overlay at a time. */
+static void osd_draw(const char *title, const char *const *keys,
+                     const char *const *desc, int n) {
   XSetWindowAttributes swa;
   XftFont *f = NULL;
   XftDraw *d;
   float s;
-  int i, k, x, y, w = 0, h = 0, lh = 0, n, maxw, pad = 0, gap = 0;
-  n = (int)LEN(help) + 1;
+  int i, k, x, y, w = 0, h = 0, lh = 0, maxw, pad = 0, gap = 0, keyw = 0,
+      keygap = 0, rows;
   for (k = (int)(osd_scale * 10 + 0.5f); k >= 5; k--) {
     s = (float)k / 10.0f;
     f = osd_font_at(s);
     pad = (int)(12 * s + 0.5f);
     gap = (int)(4 * s + 0.5f);
+    keygap = (int)(10 * s + 0.5f);
     lh = f->ascent + f->descent + gap;
-    snprintf(title, sizeof title, "stab help   x%.1f", s);
-    maxw = textwf(f, title);
-    for (i = 0; i < (int)LEN(help); i++)
-      maxw = MAX(maxw, textwf(f, help[i]));
+    keyw = 0;
+    if (keys)
+      for (i = 0; i < n; i++)
+        if (keys[i])
+          keyw = MAX(keyw, textwf(f, keys[i]));
+    maxw = title ? textwf(f, title) : 0;
+    for (i = 0; i < n; i++) {
+      int lw = textwf(f, desc[i]);
+      if (keys && keys[i])
+        lw += keyw + keygap;
+      maxw = MAX(maxw, lw);
+    }
     w = maxw + pad * 2;
-    h = n * lh + pad * 2;
+    rows = n + (title ? 1 : 0);
+    h = rows * lh + pad * 2;
     osd_eff = s;
     if ((w <= ww - 24 && h <= wh - bh - 16) || k == 5)
       break;
@@ -904,19 +879,86 @@ static void osd_show(void) {
   XMapRaised(dpy, osd_win);
   XSetForeground(dpy, gc, c_osd_bg.pixel);
   XFillRectangle(dpy, osd_win, gc, 0, 0, w, h);
+  XSetForeground(dpy, gc, c_border.pixel);
+  XDrawRectangle(dpy, osd_win, gc, 0, 0, w - 1, h - 1);
   d = XftDrawCreate(dpy, osd_win, DefaultVisual(dpy, scr),
                     DefaultColormap(dpy, scr));
   y = pad + f->ascent;
-  XftDrawStringUtf8(d, &c_osd_fg, f, pad, y, (const FcChar8 *)title,
-                    (int)strlen(title));
-  y += lh;
-  for (i = 0; i < (int)LEN(help); i++) {
-    XftDrawStringUtf8(d, &c_osd_fg, f, pad, y, (const FcChar8 *)help[i],
-                      (int)strlen(help[i]));
+  if (title) {
+    XftDrawStringUtf8(d, &c_osd_fg, f, pad, y, (const FcChar8 *)title,
+                      (int)strlen(title));
+    y += lh;
+  }
+  for (i = 0; i < n; i++) {
+    if (keys && keys[i]) {
+      int kw = keyw + keygap;
+      XSetForeground(dpy, gc, c_sbg.pixel);
+      XFillRectangle(dpy, osd_win, gc, pad, y - f->ascent, kw - gap,
+                     lh - gap);
+      XftDrawStringUtf8(d, &c_sfg, f, pad + gap / 2, y,
+                        (const FcChar8 *)keys[i], (int)strlen(keys[i]));
+      XftDrawStringUtf8(d, &c_osd_fg, f, pad + kw, y,
+                        (const FcChar8 *)desc[i], (int)strlen(desc[i]));
+    } else {
+      XftDrawStringUtf8(d, &c_osd_fg, f, pad, y, (const FcChar8 *)desc[i],
+                        (int)strlen(desc[i]));
+    }
     y += lh;
   }
   XftDrawDestroy(d);
   XFlush(dpy);
+}
+
+static void osd_redraw(void) {
+  static const char *help[] = {
+      "Ctrl+Shift+Return    new tab (max 9)",
+      "Ctrl+Shift+W         close tab (all its panes)",
+      "Ctrl+Tab / Ctrl+Shift+Tab    cycle tabs",
+      "Ctrl+Shift+Left/Right        move tab",
+      "Ctrl+1..9            jump to tab",
+      "Ctrl+\\ + Arrow       split left/right/up/down",
+      "Ctrl+Alt+Arrow       focus neighbor pane",
+      "Ctrl+Shift+= / -     zoom current st + panel",
+      "Ctrl+Shift+0         reset current st zoom",
+      "Ctrl+Shift+?         toggle this panel",
+  };
+  static const char *leader_keys[] = {"Left", "Right", "Up", "Down",
+                                      "w",    "Tab",  "Esc"};
+  static const char *leader_desc[] = {"split left", "split right", "split up",
+                                      "split down", "close pane",  "next pane",
+                                      "cancel"};
+  char title[64];
+  switch (osd_mode) {
+  case OSD_HELP:
+    osd_eff = osd_scale;
+    snprintf(title, sizeof title, "stab help   x%.1f", osd_eff);
+    osd_draw(title, NULL, help, (int)LEN(help));
+    break;
+  case OSD_LEADER:
+    osd_draw("Ctrl+\\  which key?", leader_keys, leader_desc,
+             (int)LEN(leader_keys));
+    break;
+  case OSD_NOTICE: {
+    const char *msg = osd_notice_msg;
+    osd_draw(NULL, NULL, &msg, 1);
+    break;
+  }
+  default:
+    osd_hide();
+    break;
+  }
+}
+
+static void osd_show_leader(void) {
+  osd_mode = OSD_LEADER;
+  osd_redraw();
+}
+
+static void osd_notice(const char *msg) {
+  snprintf(osd_notice_msg, sizeof osd_notice_msg, "%s", msg);
+  osd_mode = OSD_NOTICE;
+  osd_notice_ticks = 20; /* 2s at 100ms per tick */
+  osd_redraw();
 }
 
 static void osd_set_scale(float s) {
@@ -927,11 +969,12 @@ static void osd_set_scale(float s) {
   if (s == osd_scale)
     return;
   osd_scale = s;
-  if (show_osd)
-    osd_show();
+  if (osd_mode != OSD_NONE)
+    osd_redraw();
 }
 
 static void osd_hide(void) {
+  osd_mode = OSD_NONE;
   if (osd_win != None) {
     XUnmapWindow(dpy, osd_win);
     XFlush(dpy);
@@ -972,24 +1015,21 @@ static void cellpush(Client *c, int tab, int x, int y, int w, int h) {
 }
 
 /*
- * 三行结构，每个标签占一列：
- *   [tab1]            [tab2]
- *    |tab1 its own       |tab2 its own
- *   [split1][split2]  [split3][split4]
- * 窗格行每个格子都可点击聚焦，包括原始窗格。
+ * 单行紧凑标签栏：每个标签占一列，编号、当前目录和窗格按钮排在一起。
+ *   [1 ~/onanism/stab][1.1][1.2]   [2 ~/src][2.1]
+ * 窗格按钮和窗格内容区都可点击聚焦。
  */
 static void drawbar(void) {
-  char label[320], cwd[PATH_MAX], compact[PATH_MAX], title[PATH_MAX + 16],
+  char label[320], cwd[PATH_MAX], compact[256], title[PATH_MAX + 16],
       plab[64];
-  int i, j, colx, cw, cx, pw, w;
+  int i, j, colx, cw, labelw, pane_total, pw, cx;
   ncells = 0;
   XSetForeground(dpy, gc, c_bar.pixel);
   XFillRectangle(dpy, pm, gc, 0, 0, ww, bh);
   if (ntabs == 0) {
-    const char *hint = "stab  |  Ctrl+Shift+Return: 新建终端";
-    w = textw(hint);
-    drawtext((ww - w) / 2, rowh * 2, w + 10, rowh, hint, &c_dim, &c_bar,
-             false);
+    const char *hint = "stab  |  Ctrl+Shift+Return: new tab";
+    int tw = textw(hint);
+    drawtext((ww - tw) / 2, 0, tw + 10, rowh, hint, &c_dim, &c_bar, false);
     goto commit;
   }
   for (i = 0; i < ntabs; i++) {
@@ -1012,26 +1052,28 @@ static void drawbar(void) {
       fg = &c_urgfg;
       bg = &c_urgbg;
     }
-    /* 行 1：标签按钮 */
-    snprintf(label, sizeof label, "[%d %s]", i + 1,
-             active ? active->title : "st");
-    drawtext(colx, 0, cw, rowh, label, fg, bg, true);
-
-    /* 行 2：该标签自己的当前工作目录，列内居中，不省略为 ... */
+    l = tabclients(tabs[i]);
+    /* 多窗格时在标签列右侧放紧凑窗格按钮，单窗格时整列即该窗格 */
+    pane_total = 0;
+    if (l.n > 1) {
+      pane_total = MIN(l.n * PANE_CHIP_W, cw / 2);
+      if (pane_total / l.n < 18 || cw - pane_total < 80)
+        pane_total = 0;
+    }
+    labelw = cw - pane_total;
     cwd[0] = '\0';
     if (active)
       tabdir(active, cwd, sizeof cwd);
-    compactcwd(compact, sizeof compact, cwd[0] ? cwd
-                                       : (i == sel ? last_cwd : ""));
-    drawcentered(colx, rowh, cw, rowh, compact, &c_tfg, &c_bar);
-
-    /* 行 3：该标签的所有窗格，各自可点击聚焦 */
-    l = tabclients(tabs[i]);
-    for (j = 0; j < l.n; j++) {
+    compactcwd(compact, sizeof compact,
+               cwd[0] ? cwd : (i == sel ? last_cwd : ""));
+    snprintf(label, sizeof label, "[%d %s]", i + 1,
+             compact[0] ? compact : (active ? active->title : "st"));
+    drawtext(colx, 0, labelw, rowh, label, fg, bg, true);
+    for (j = 0; j < l.n && pane_total > 0; j++) {
       Client *c = l.v[j];
       XftColor *pfg = &c_dim, *pbg = &c_tbg;
-      cx = colx + (cw / l.n) * j;
-      pw = (j == l.n - 1) ? colx + cw - cx : cw / l.n;
+      cx = colx + labelw + (pane_total / l.n) * j;
+      pw = (j == l.n - 1) ? colx + cw - cx : pane_total / l.n;
       if (c == tabs[i]->active) {
         pfg = &c_sfg;
         pbg = &c_sbg;
@@ -1039,23 +1081,20 @@ static void drawbar(void) {
         pfg = &c_urgfg;
         pbg = &c_urgbg;
       }
-      snprintf(plab, sizeof plab, "%d.%d%c", i + 1, j + 1,
+      snprintf(plab, sizeof plab, "%d%c", j + 1,
                c->zoom > 0 ? '+' : (c->zoom < 0 ? '-' : ' '));
-      drawtext(cx, rowh * 2, pw, rowh, plab, pfg, pbg, true);
-      cellpush(c, i, cx, rowh * 2, pw, rowh);
+      drawtext(cx, 0, pw, rowh, plab, pfg, pbg, false);
+      cellpush(c, i, cx, 0, pw, rowh);
     }
     free(l.v);
+    if (i < ntabs - 1) {
+      XSetForeground(dpy, gc, c_border.pixel);
+      XFillRectangle(dpy, pm, gc, colx + cw - 1, 0, 1, rowh);
+    }
   }
-  /* 行间细分隔线 */
-  XSetForeground(dpy, gc, c_tbg.pixel);
-  XFillRectangle(dpy, pm, gc, 0, rowh - 1, ww, 1);
-  XFillRectangle(dpy, pm, gc, 0, rowh * 2 - 1, ww, 1);
-
-  if (split_leader) {
-    const char *hint =
-        "split: Left  Right  Up  Down  (w close pane, Tab next pane, Esc cancel)";
-    drawcentered(0, rowh, ww, rowh, hint, &c_sbg, &c_bar);
-  }
+  /* 标签栏底边细线 */
+  XSetForeground(dpy, gc, c_border.pixel);
+  XFillRectangle(dpy, pm, gc, 0, rowh, ww, 1);
 
   /* 容器标题：固定 stab 开头 + 当前工作目录 */
   cwd[0] = '\0';
@@ -1135,7 +1174,7 @@ static void place_client(Client *c, int x, int y, int w, int h,
 }
 
 static void layout_node(Node *n, int x, int y, int w, int h, bool visible) {
-  int aw, ah;
+  int aw, ah, half = PANE_GAP / 2;
   if (!n)
     return;
   if (!n->split) {
@@ -1145,26 +1184,33 @@ static void layout_node(Node *n, int x, int y, int w, int h, bool visible) {
   }
   if (n->dir == SPLIT_H) {
     aw = (int)(w * n->ratio);
+    if (aw < half + 1)
+      aw = half + 1;
+    if (aw > w - half - 1)
+      aw = w - half - 1;
     if (aw < 1)
       aw = 1;
-    if (aw > w - 1)
-      aw = w - 1;
-    layout_node(n->a, x, y, aw, h, visible);
-    layout_node(n->b, x + aw, y, w - aw, h, visible);
+    layout_node(n->a, x, y, MAX(1, aw - half), h, visible);
+    layout_node(n->b, x + aw + half, y, MAX(1, w - aw - half), h, visible);
   } else {
     ah = (int)(h * n->ratio);
+    if (ah < half + 1)
+      ah = half + 1;
+    if (ah > h - half - 1)
+      ah = h - half - 1;
     if (ah < 1)
       ah = 1;
-    if (ah > h - 1)
-      ah = h - 1;
-    layout_node(n->a, x, y, w, ah, visible);
-    layout_node(n->b, x, y + ah, w, h - ah, visible);
+    layout_node(n->a, x, y, w, MAX(1, ah - half), visible);
+    layout_node(n->b, x, y + ah + half, w, MAX(1, h - ah - half), visible);
   }
 }
 
 static void layout_apply(Tab *t) {
-  if (t)
-    layout_node(t->root, 0, bh, ww, wh - bh, t == tabs[sel]);
+  if (!t)
+    return;
+  layout_node(t->root, 0, bh, ww, wh - bh, t == tabs[sel]);
+  /* 容器背景即分隔线颜色：重画窗格间隙，上下分屏也有可见边线 */
+  XClearArea(dpy, win, 0, bh, ww, wh - bh, False);
 }
 
 static void layout_hide(Tab *t) {
@@ -1261,7 +1307,7 @@ static void focus(Client *c) {
     }
     recomputeurgency();
   }
-  if (show_osd && osd_win != None)
+  if (osd_mode != OSD_NONE && osd_win != None)
     XRaiseWindow(dpy, osd_win);
   if (confirm_win != None && confirm_kind != CONF_NONE)
     XRaiseWindow(dpy, confirm_win);
@@ -1275,8 +1321,6 @@ static void focus_tab(int i) {
   Client *c;
   if (i < 0 || i >= ntabs || !tabs[i]->root)
     return;
-  if (i != sel)
-    lastsel = sel;
   c = tabs[i]->active;
   if (!c || getclient(c->win) != c) {
     l = tabclients(tabs[i]);
@@ -1316,6 +1360,12 @@ static void newtab(void) {
   const char *dir = NULL;
   Tab *t;
   int pos, zoom = 0;
+  if (ntabs >= MAX_TABS) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "maximum %d tabs reached", MAX_TABS);
+    osd_notice(msg);
+    return;
+  }
   if (sel >= 0 && tabs[sel]->active) {
     if (tabdir(tabs[sel]->active, cwd, sizeof cwd))
       dir = cwd;
@@ -1470,11 +1520,12 @@ static void focusidx(const Arg *arg) {
 
 static void toggle_osd(const Arg *arg) {
   (void)arg;
-  show_osd = !show_osd;
-  if (show_osd)
-    osd_show();
-  else
+  if (osd_mode == OSD_HELP)
     osd_hide();
+  else {
+    osd_mode = OSD_HELP;
+    osd_redraw();
+  }
 }
 
 static void k_newtab(const Arg *a) {
@@ -1635,6 +1686,15 @@ static void updatetitle(Client *c) {
   drawbar();
 }
 
+/* 在 st 子窗口上登记被动按键抓取：点击分屏内容即可切换焦点，
+   GrabModeAsync 保证选择/粘贴等原有鼠标行为照常传给 st。 */
+static void grab_client_buttons(Window w) {
+  int b;
+  for (b = Button1; b <= Button3; b++)
+    XGrabButton(dpy, b, AnyModifier, w, False, ButtonPressMask, GrabModeAsync,
+                GrabModeAsync, None, None);
+}
+
 static void manage(Window w) {
   long pid;
   Pending p;
@@ -1667,6 +1727,7 @@ static void manage(Window w) {
   if (!p.node || p.node->c)
     return;
   XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
+  grab_client_buttons(w);
   c = xmalloc(sizeof *c);
   memset(c, 0, sizeof *c);
   c->win = w;
@@ -1687,7 +1748,7 @@ static void remove_client(Client *c) {
   Tab *t;
   Node *leaf, *parent = NULL, **pslot = NULL, *sibling;
   int ti = -1, i;
-  bool was_sel;
+  bool was_sel, was_active;
   if (!c)
     return;
   t = c->tab;
@@ -1711,6 +1772,7 @@ static void remove_client(Client *c) {
       parent->b = NULL;
     free(parent);
   }
+  was_active = (t->active == c);
   free(leaf);
   free(c);
 
@@ -1734,7 +1796,7 @@ static void remove_client(Client *c) {
     }
     free(t);
     if (ntabs == 0) {
-      sel = lastsel = -1;
+      sel = -1;
       last_cwd[0] = '\0';
       snprintf(last_wmtitle, sizeof last_wmtitle, "stab");
       xsettitle(win, "stab");
@@ -1746,12 +1808,9 @@ static void remove_client(Client *c) {
       sel--;
     if (sel >= ntabs)
       sel = ntabs - 1;
-    if (lastsel > ti)
-      lastsel--;
-    if (lastsel >= ntabs)
-      lastsel = ntabs - 1;
     if (was_sel) {
-      int target = lastsel >= 0 ? lastsel : sel;
+      /* 关闭当前标签时向左邻居回退，最左标签则落到新的第一个 */
+      int target = ti > 0 ? ti - 1 : 0;
       if (target >= ntabs)
         target = ntabs - 1;
       focus_tab(target);
@@ -1761,17 +1820,19 @@ static void remove_client(Client *c) {
     }
     return;
   }
-  if (t->active == c) {
-    ClientList l = tabclients(t);
-    Client *next = l.n > 0 ? l.v[0] : NULL;
-    free(l.v);
-    t->active = NULL;
-    if (t == tabs[sel] && next)
-      focus(next);
-    else
+  {
+    if (was_active) {
+      ClientList l = tabclients(t);
+      Client *next = l.n > 0 ? l.v[0] : NULL;
+      free(l.v);
+      t->active = NULL;
+      if (t == tabs[sel] && next)
+        focus(next);
+      else
+        drawbar();
+    } else {
       drawbar();
-  } else {
-    drawbar();
+    }
   }
 }
 
@@ -1811,7 +1872,7 @@ static void close_wholetab(Tab *t) {
   freenode(t->root);
   free(t);
   if (ntabs == 0) {
-    sel = lastsel = -1;
+    sel = -1;
     last_cwd[0] = '\0';
     snprintf(last_wmtitle, sizeof last_wmtitle, "stab");
     xsettitle(win, "stab");
@@ -1823,12 +1884,9 @@ static void close_wholetab(Tab *t) {
     sel--;
   if (sel >= ntabs)
     sel = ntabs - 1;
-  if (lastsel > ti)
-    lastsel--;
-  if (lastsel >= ntabs)
-    lastsel = ntabs - 1;
   if (was_sel) {
-    int target = lastsel >= 0 ? lastsel : sel;
+    /* 关闭当前标签时向左邻居回退，最左标签则落到新的第一个 */
+    int target = ti > 0 ? ti - 1 : 0;
     if (target >= ntabs)
       target = ntabs - 1;
     focus_tab(target);
@@ -1845,29 +1903,35 @@ static void buttonpress(const XEvent *e) {
   const XButtonPressedEvent *ev = &e->xbutton;
   Arg a;
   int i;
+  if (osd_mode == OSD_NOTICE)
+    osd_hide();
   if (confirm_kind != CONF_NONE || split_leader)
     return;
-  if (ev->window != win || ev->y > bh)
+  /* 点击窗格内容区：聚焦该分屏，事件同时照常交给 st 处理选择/粘贴 */
+  if (ev->window != win) {
+    Client *c = getclient(ev->window);
+    if (c && sel >= 0 && c->tab == tabs[sel] && c != tabs[sel]->active)
+      focus(c);
+    return;
+  }
+  if (ev->y > bh)
     return;
   if (ev->button == Button4 || ev->button == Button5) {
     a.i = ev->button == Button4 ? -1 : +1;
     cycle_tab(&a);
     return;
   }
-  /* 窗格行：可直接点击聚焦任意窗格（包括原始窗格）或中键关闭该窗格 */
-  if (ev->y >= rowh * 2) {
-    for (i = 0; i < ncells; i++)
-      if (ev->x >= cells[i].x && ev->x < cells[i].x + cells[i].w &&
-          ev->y >= cells[i].y && ev->y < cells[i].y + cells[i].h) {
-        if (ev->button == Button1)
-          focus(cells[i].c);
-        else if (ev->button == Button2)
-          request_closepane(cells[i].c);
-        return;
-      }
-    return;
-  }
-  /* 标签行 / 路径行 */
+  /* 标签栏中的窗格按钮 */
+  for (i = 0; i < ncells; i++)
+    if (ev->x >= cells[i].x && ev->x < cells[i].x + cells[i].w &&
+        ev->y >= cells[i].y && ev->y < cells[i].y + cells[i].h) {
+      if (ev->button == Button1)
+        focus(cells[i].c);
+      else if (ev->button == Button2)
+        request_closepane(cells[i].c);
+      return;
+    }
+  /* 标签按钮 */
   for (i = 0; i < ntabs; i++) {
     if (ev->x >= tabs[i]->tx && ev->x < tabs[i]->tx + tabs[i]->tw) {
       if (ev->button == Button1)
@@ -1902,8 +1966,8 @@ static void confignotify(const XEvent *e) {
   if (sel >= 0)
     layout_apply(tabs[sel]);
   drawbar();
-  if (show_osd)
-    osd_show();
+  if (osd_mode != OSD_NONE)
+    osd_redraw();
   if (confirm_kind != CONF_NONE)
     confirm_show(confirm_kind, confirm_target, confirm_tab);
 }
@@ -1939,8 +2003,8 @@ static void unmapnotify(const XEvent *e) {
 static void expose(const XEvent *e) {
   const XExposeEvent *ev = &e->xexpose;
   if (ev->window == osd_win) {
-    if (show_osd)
-      osd_show();
+    if (osd_mode != OSD_NONE)
+      osd_redraw();
     return;
   }
   if (ev->window == confirm_win) {
@@ -2052,9 +2116,9 @@ static void setup(const char *geometry) {
   if (!(font = XftFontOpenName(dpy, scr, fontname)) &&
       !(font = XftFontOpenName(dpy, scr, "fixed")))
     die("stab: cannot load font '%s'\n", fontname);
-  rowh = font->ascent + font->descent + 6;
-  bh = rowh * 3;
-  c_bg = color(col_bg);
+  rowh = font->ascent + font->descent + 8;
+  bh = rowh + 1; /* 单行紧凑标签栏 + 1px 底边线 */
+  c_border = color(col_border);
   c_bar = color(col_bar);
   c_tfg = color(col_tabfg);
   c_tbg = color(col_tabbg);
@@ -2094,8 +2158,9 @@ static void setup(const char *geometry) {
     if (wy < 0)
       wy = DisplayHeight(dpy, scr) + wy - wh;
   }
-  win =
-      XCreateSimpleWindow(dpy, root, wx, wy, ww, wh, 0, c_bg.pixel, c_bg.pixel);
+  /* 容器背景即窗格分隔线颜色 */
+  win = XCreateSimpleWindow(dpy, root, wx, wy, ww, wh, 0, c_border.pixel,
+                            c_border.pixel);
   XMapRaised(dpy, win);
   XSelectInput(dpy, win,
                SubstructureRedirectMask | SubstructureNotifyMask |
@@ -2226,6 +2291,8 @@ static void run(void) {
     if (r == 0) {
       tick_kill();
       check_cwd();
+      if (osd_mode == OSD_NOTICE && --osd_notice_ticks <= 0)
+        osd_hide();
     }
   }
 }
