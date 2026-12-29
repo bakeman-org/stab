@@ -1,0 +1,2 @@
+[x] 1. when I do mod + shift + q at i3wm which means I want to quit window, quit st window failed on this fork st version
+[x] 2. version file should be always one line? can I hack as I want multiple line and bake into program

@@ -1,0 +1,39 @@
+#!/bin/sh
+set -xe
+
+[ -p /dev/stdin ] && cat > /dev/null
+
+snapshot=${ST_HISTORY_SNAPSHOT:-${XDG_CACHE_HOME:-$HOME/.cache}/st-history}
+histfile=${HISTFILE:-$HOME/.bash_history}
+rows=${ST_HISTORY_ROWS:-30}
+
+case "$1" in
+-r)
+	mkdir -p "${snapshot%/*}" && cp -f "$histfile" "$snapshot"
+	exit 0
+	;;
+-h)
+	printf 'usage: %s [-r]\n  -r: refresh snapshot from %s\n' "${0##*/}" "$histfile"
+	exit 0
+	;;
+esac
+
+[ -r "$snapshot" ] || snapshot=$histfile
+[ -r "$snapshot" ] || exit 1
+
+tmpdir=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmpdir"' EXIT INT HUP TERM
+
+tac "$snapshot" |
+	grep -av '^#' |
+	awk 'NF && !seen[$0]++' |
+	head -n "$rows" > "$tmpdir/menu"
+
+[ -s "$tmpdir/menu" ] || exit 1
+
+n=$(wc -l < "$tmpdir/menu")
+sel=$(dmenu -i -l "$n" -p 'History:' < "$tmpdir/menu")
+[ -z "$sel" ] && exit 0
+
+printf '%s' "$sel" | xclip -selection clipboard -i -quiet
+

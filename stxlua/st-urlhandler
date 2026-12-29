@@ -1,0 +1,40 @@
+#!/bin/sh
+set -xe
+
+tmpdir=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmpdir"' EXIT INT HUP TERM
+
+urlregex='(((http|https|gopher|gemini|ftp|ftps|git)://|www\.)[a-zA-Z0-9.]*[:;a-zA-Z0-9./+@$&%?$#=~_-]*[a-zA-Z0-9/])|((magnet:\?xt=urn:btih:)[a-zA-Z0-9]*)'
+
+sed 's/.*│//g' | tr -d '\n' |
+	grep -aEo "$urlregex" |
+	awk '!seen[$0]++' |
+	sed -E 's#[.,;:!?|)]+$##; s#^www\.#http://www.#' > "$tmpdir/urls"
+
+[ -s "$tmpdir/urls" ] || exit 1
+
+pick() {
+	dmenu -i -l 10 -p "$1" < "$tmpdir/urls"
+}
+
+while getopts "hoc" opt; do
+	case "$opt" in
+	h)
+		printf 'usage: %s [-o|-c]\n  -o: open\n  -c: copy\n' "${0##*/}"
+		exit 0
+		;;
+	o)
+		chosen=$(pick 'Follow which url?') || exit 0
+		[ -n "$chosen" ] && setsid -f xdg-open "$chosen" >/dev/null 2>&1
+		;;
+	c)
+		chosen=$(pick 'Copy which url?') || exit 0
+		[ -n "$chosen" ] && printf '%s' "$chosen" | xclip -selection clipboard -i -quiet
+		;;
+	*)
+		printf 'invalid option: -%s\n' "$opt" >&2
+		exit 1
+		;;
+	esac
+done
+
