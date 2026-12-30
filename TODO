@@ -1,5 +1,0 @@
-[x] the split focus: mouse cursor hovering over a split pane focuses it (no click needed)
-[x] support vendored original-st as well as stxlua:
-    - hover focus / click focus / splits / tab title+cwd / xembed work via -w and _NET_WM_PID
-    - zoom keys auto-detected by WM_CLASS (original st: Ctrl+Shift+PgUp/PgDn/Home; stxlua: Alt+=/-/0)
-    - original st has no scrollback; selection/splits handled by st/stab

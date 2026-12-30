@@ -177,6 +177,7 @@ void externalpipe(const Arg *);
 void kscrolldown(const Arg *);
 void kscrollup(const Arg *);
 static void selscroll(int, int);
+static double sel_autoscroll_tick(struct timespec);
 static int in_scrollbar(XEvent *);
 static int in_findbar(XEvent *);
 static void sbsetscroll(int);
@@ -526,7 +527,26 @@ static void (*handler[LASTEvent])(XEvent *) = {
 /* Globals */
 static DC dc;
 static XWindow xw;
+typedef struct {
+  int mode;
+  int type;
+  int snap;
+  /*
+   * Selection variables:
+   * nb – normalized coordinates of the beginning of the selection
+   * ne – normalized coordinates of the end of the selection
+   * ob – original coordinates of the beginning of the selection
+   * oe – original coordinates of the end of the selection
+   */
+  struct {
+    int x, y;
+  } nb, ne, ob, oe;
+
+  int alt;
+} Selection;
+
 static XSelection xsel;
+static Selection sel;
 static TermWindow win;
 static int sbwidth;      /* 实际启用的滚动条宽度，窗口太窄时为 0 */
 static int sbbusy;       /* 滚动条拖拽中 */
@@ -576,6 +596,13 @@ static int focused = 0;
 
 static int oldbutton = 3; /* button event on startup: 3 = release */
 static uint buttons;      /* bit field of pressed buttons */
+static int sel_autoscroll_dir = 0; /* -1 up, +1 down while drag-selecting */
+static int sel_autoscroll_col = 0;
+static int sel_autoscroll_y = 0;
+static double sel_autoscroll_ramp = 0.0;
+static double sel_autoscroll_accum = 0.0;
+static int sel_drag_grabbed = 0;
+static struct timespec sel_autoscroll_last = {0};
 
 void clipcopy(const Arg *dummy) {
   Atom clipboard;
@@ -853,6 +880,13 @@ void bpress(XEvent *e) {
     xsel.tclick1 = now;
 
     selstart(evcol(e), evrow(e), snap);
+    sel_autoscroll_dir = 0;
+    if (!sel_drag_grabbed &&
+        XGrabPointer(xw.dpy, xw.win, False,
+                     ButtonReleaseMask | ButtonMotionMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, None,
+                     CurrentTime) == GrabSuccess)
+      sel_drag_grabbed = 1;
   }
 }
 
@@ -1046,11 +1080,42 @@ void brelease(XEvent *e) {
 
   if (mouseaction(e, 1))
     return;
-  if (btn == Button1)
+  if (btn == Button1) {
+    if (sel_drag_grabbed) {
+      XUngrabPointer(xw.dpy, CurrentTime);
+      sel_drag_grabbed = 0;
+    }
+    sel_autoscroll_dir = 0;
+    sel_autoscroll_ramp = sel_autoscroll_accum = 0.0;
     mousesel(e, 1);
+  }
+}
+
+static void sel_autoscroll_stop(void) {
+  sel_autoscroll_dir = 0;
+  sel_autoscroll_ramp = sel_autoscroll_accum = 0.0;
+  sel_autoscroll_last = (struct timespec){0};
+}
+
+/* 根据指针离边缘的距离决定方向和强度：越靠近边缘越慢，便于停在目标行 */
+static void sel_autoscroll_update(int col, int y) {
+  int margin = MAX(2 * win.ch, 24), dir = 0;
+  if (y < margin)
+    dir = -1;
+  else if (y > win.th - margin)
+    dir = 1;
+  if (dir != sel_autoscroll_dir) {
+    sel_autoscroll_ramp = sel_autoscroll_accum = 0.0;
+    sel_autoscroll_last = (struct timespec){0};
+  }
+  sel_autoscroll_dir = dir;
+  sel_autoscroll_col = col;
+  sel_autoscroll_y = y;
 }
 
 void bmotion(XEvent *e) {
+  int y, col;
+
   if (sbbusy && (e->xbutton.state & Button1Mask)) {
     sbdragto(e);
     return;
@@ -1061,8 +1126,23 @@ void bmotion(XEvent *e) {
     return;
   }
 
+  y = e->xbutton.y - borderpx;
+  col = evcol(e);
+
+  /* 指针拖出窗口时不要把选区瞬间拉到顶/底，交给平滑滚动逐行扩展 */
+  if (sel.mode == SEL_READY && (e->xbutton.state & Button1Mask) &&
+      (y < 0 || y >= win.th)) {
+    sel_autoscroll_update(col, y);
+    return;
+  }
+
   mousesel(e, 0);
+  if (sel.mode == SEL_READY && (e->xbutton.state & Button1Mask))
+    sel_autoscroll_update(col, y);
+  else
+    sel_autoscroll_stop();
 }
+
 
 void cresize(int width, int height) {
   int col, row;
@@ -2376,6 +2456,16 @@ void run(void) {
         (handler[ev.type])(&ev);
     }
 
+    double scroll_wait = sel_autoscroll_tick(now);
+    if (scroll_wait >= 0) {
+      if (!drawing) {
+        trigger = now;
+        drawing = 1;
+      }
+      timeout = scroll_wait;
+      continue;
+    }
+
     /*
      * To reduce flicker and tearing, when new content or event
      * triggers drawing, we first wait a bit to ensure we got
@@ -3513,23 +3603,6 @@ typedef struct {
   char state;
 } TCursor;
 
-typedef struct {
-  int mode;
-  int type;
-  int snap;
-  /*
-   * Selection variables:
-   * nb – normalized coordinates of the beginning of the selection
-   * ne – normalized coordinates of the end of the selection
-   * ob – original coordinates of the beginning of the selection
-   * oe – original coordinates of the end of the selection
-   */
-  struct {
-    int x, y;
-  } nb, ne, ob, oe;
-
-  int alt;
-} Selection;
 
 /* Internal representation of the screen */
 typedef struct {
@@ -3647,7 +3720,65 @@ static ssize_t xwrite(int, const char *, size_t);
 /* Globals */
 static Term term;
 static int histused; /* 已写入滚动环的行数，上限 HISTSIZE */
-static Selection sel;
+
+/* 拖选到顶/底边缘时按距离渐进加速、每帧最多滚一行，便于精确停在目标行 */
+static double sel_autoscroll_tick(struct timespec now) {
+  const double tick_ms = 33.0;
+  double dt, speed;
+  int n, margin, over, row;
+  Arg a;
+
+  if (!sel_autoscroll_dir || sel.mode != SEL_READY ||
+      !(buttons & (1 << (Button1 - 1))))
+    return -1;
+  if (sel_autoscroll_last.tv_sec == 0 && sel_autoscroll_last.tv_nsec == 0) {
+    sel_autoscroll_last = now;
+    return tick_ms;
+  }
+  dt = TIMEDIFF(now, sel_autoscroll_last);
+  sel_autoscroll_last = now;
+  if (dt < 0)
+    dt = 0;
+  if (dt > 100)
+    dt = 100; /* 卡顿后不补偿爆发式滚动 */
+
+  /* 250ms 内从 0 平滑加速；移回中间区域会立即复位 */
+  sel_autoscroll_ramp = MIN(1.0, sel_autoscroll_ramp + dt / 250.0);
+  margin = MAX(2 * win.ch, 24);
+  over = (sel_autoscroll_dir < 0) ? (margin - sel_autoscroll_y)
+                                  : (sel_autoscroll_y - (win.th - margin));
+  speed = (0.8 + 11.0 * MIN(1.0, MAX(0.0, (double)over / (margin * 2.0)))) *
+          sel_autoscroll_ramp; /* 行/秒 */
+  sel_autoscroll_accum += speed * dt / 1000.0;
+  n = (int)floor(sel_autoscroll_accum);
+  if (n <= 0)
+    return MAX(1.0, tick_ms - dt);
+  n = 1; /* 每次只滚一行，避免一下跳到顶/底 */
+  sel_autoscroll_accum -= n;
+
+  if (sel.ob.x != -1) {
+    if (sel_autoscroll_dir < 0) {
+      if (sel.ob.y + n > term.bot)
+        sel.ob.y = term.bot - n;
+      if (sel.oe.y + n > term.bot)
+        sel.oe.y = term.bot - n;
+    } else {
+      if (sel.ob.y - n < term.top)
+        sel.ob.y = term.top + n;
+      if (sel.oe.y - n < term.top)
+        sel.oe.y = term.top + n;
+    }
+  }
+  a.i = n;
+  if (sel_autoscroll_dir < 0)
+    kscrollup(&a);
+  else
+    kscrolldown(&a);
+  row = (sel_autoscroll_dir < 0) ? term.top : term.bot;
+  selextend(sel_autoscroll_col, row, SEL_REGULAR, 0);
+  tfulldirt();
+  return tick_ms;
+}
 static CSIEscape csiescseq;
 static STREscape strescseq;
 static int iofd = 1;

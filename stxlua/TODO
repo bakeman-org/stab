@@ -1,2 +1,3 @@
-[x] 1. when I do mod + shift + q at i3wm which means I want to quit window, quit st window failed on this fork st version
-[x] 2. version file should be always one line? can I hack as I want multiple line and bake into program
+todos enhance UIUX
+[x] 1. drag-select auto-scroll: smooth, proximity-based scrolling at top/bottom edge.
+    -> fixed: 2-row edge band with distance/speed ramp (0.8..12 lines/s, 250ms ease-in), fixed 33ms tick with one-line-per-tick cap and fractional accumulator (no burst on entry), no selection snap when pointer leaves window, immediate stop/reset when pointer returns to the middle; pointer grab released on ButtonRelease.
